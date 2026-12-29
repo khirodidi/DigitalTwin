@@ -1,17 +1,19 @@
 // =============================================================================
 // frontend/src/pages/ConfigPage.jsx
-// Four-tab configuration page:
+// Five-tab configuration page:
 //   Tab 1 — Factory Layout  : blueprint image, grid N×M, zone definitions
 //   Tab 2 — Sensors         : coverage type + passable flag per sensor
 //   Tab 3 — Workers         : add / edit workers + zone/sensor authorisations
 //   Tab 4 — Trajectory      : select worker → draw path on grid
+//   Tab 5 — Simulator       : configure and run the WSN simulator in-app
 // =============================================================================
 
 import { useState, useEffect } from "react";
-import FactoryLayout  from "../components/FactoryLayout";
-import SensorEditor   from "../components/SensorEditor";
-import WorkerManager  from "../components/WorkerManager";
-import TrajectoryMap  from "../components/TrajectoryMap";
+import FactoryLayout   from "../components/FactoryLayout";
+import SensorEditor    from "../components/SensorEditor";
+import WorkerManager   from "../components/WorkerManager";
+import TrajectoryMap   from "../components/TrajectoryMap";
+import SimulatorPanel  from "../components/SimulatorPanel";
 
 const API = process.env.REACT_APP_API_URL || "http://localhost:8000";
 
@@ -20,6 +22,7 @@ const TABS = [
   { id: "sensors",    label: "📡  Sensors"          },
   { id: "workers",    label: "👷  Workers"           },
   { id: "trajectory", label: "📍  Trajectory"        },
+  { id: "simulator",  label: "🛰️  Simulator"         },
 ];
 
 export default function ConfigPage({ onBack }) {
@@ -158,6 +161,7 @@ export default function ConfigPage({ onBack }) {
                                                 rows={factory.grid_rows}
                                                 blueprintUrl={factory.blueprint_url}
                                                 apiCall={apiCall} />}
+        {tab === "simulator"  && <SimulatorPanel showToast={showToast} />}
       </div>
 
       {/* Toast */}

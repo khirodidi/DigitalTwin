@@ -14,8 +14,15 @@ docker compose up --build              # postgres · mosquitto · backend · fro
 docker exec -i dt_postgres psql -U dt_user -d digital_twin < scripts/seed_db.sql
 open http://localhost:3000             # first run shows the setup screen
 
-docker compose --profile sim up simulator   # WSN simulator (no hardware needed)
+# The simulator is configured and started from the Configuration page
+# (Simulator tab) — it runs as a child process of the backend. This profile
+# is the headless alternative, for CI or a soak run with no browser open.
+docker compose --profile sim up simulator
 ```
+
+On Windows PowerShell the seed line must be `docker cp` + `psql -f` instead:
+`<` is not a PowerShell operator, and `seed_db.sql` holds UTF-8 that
+Get-Content mangles on PowerShell 5.1. See README.md.
 
 | Service | Port | Container |
 |---|---|---|
@@ -71,6 +78,7 @@ digitaltwin/
 │   ├── main.py                  FastAPI app, WebSocket, static mount, lifespan
 │   ├── ws_manager.py            Broadcast to all connected clients
 │   └── routes/                  assets · sensors · zones · events · system · config
+│                                 simulator — runs scripts/simulate_wsn.py as a child process
 ├── ai/
 │   ├── models/                  movement_optimiser · smart_evacuation
 │   │                            system_monitor · fire_detector
@@ -81,7 +89,7 @@ digitaltwin/
 │   ├── hooks/useConfig.js       Runtime config (NOT env vars) + live refresh
 │   ├── hooks/useWebSocket.js    Auto-reconnecting WS with keep-alive
 │   ├── pages/SetupScreen.jsx    First-run wizard (grid + blueprint mandatory)
-│   ├── pages/ConfigPage.jsx     4 tabs: layout · sensors · workers · trajectory
+│   ├── pages/ConfigPage.jsx     5 tabs: layout · sensors · workers · trajectory · simulator
 │   └── components/              FactoryMap · SensorCell · SensorGridPicker …
 ├── scripts/
 │   ├── simulate_wsn.py          Config-driven WSN simulator with trajectories
@@ -233,6 +241,13 @@ there is no migration tool. Adding a column means editing `CREATE_TABLES` in
 | `sensor_update` · `health_update` · `asset_update` | per reading |
 | `alert` · `ai_insight` | rule or model output |
 | `config_updated` | configuration changed — frontend refreshes that section |
+
+The simulator is **not** launched by hand. `api/routes/simulator.py` runs
+`scripts/simulate_wsn.py` as a managed child of the backend: parameters are
+validated and clamped server-side, persisted in `factory_config` under
+`sim_*`, and the process is stopped in the FastAPI lifespan so it never
+outlives the backend. Never pass operator input to a shell — the child is
+spawned with an argument list and a fixed script path.
 
 `config_updated` carries `{section}` so `useConfig().refresh(section)` reloads
 only what changed.
