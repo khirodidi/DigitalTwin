@@ -107,7 +107,7 @@ Click **⚙️ Configuration** in the header. Five tabs:
 | 📡 Sensors | Per sensor: coverage type (passage / machine / storage / exit), `passable` flag, description, threshold overrides |
 | 👷 Workers | Add/edit/delete assets · zone and sensor authorisations · **working station** · trajectory |
 | 📍 Trajectory | Pick a worker → observed path on the grid, with the planned route and working station overlaid |
-| 🛰️ Simulator | Configure, start, stop and watch the WSN simulator without leaving the dashboard |
+| 🛰️ Simulator | Choose where live data comes from, configure it, start/stop it and watch its output |
 
 Saving broadcasts a `config_updated` event, and the dashboard reloads only the
 affected section. No restart, no rebuild.
@@ -202,6 +202,39 @@ waypoints (BFS), and dwells at each according to that cell's coverage type.
 interval, violation rate, waypoint count and fire delay, then Start. Status,
 uptime and live output appear in the same tab, and the settings persist in
 `factory_config` like every other factory setting.
+
+### Where localisation comes from
+
+The Simulator tab offers three sources:
+
+| Source | Positions | Environment |
+|---|---|---|
+| **Script** | built-in simulator | built-in simulator |
+| **CSV + Environment** | CSV, followed live | built-in simulator |
+| **CSV only** | CSV, followed live | *nothing* — see the warning below |
+
+**CSV mode** reads a file written by an external localisation simulator such
+as Ptolemy II / VisualSense. Drop it in `data/` (bind-mounted to `/app/data`
+in the backend container), pick it in the tab, press **Read columns** to map
+them from the real header, then Start. Every row the writer appends is
+published within one poll interval — 100 ms by default — so the dashboard
+moves as the external simulation runs.
+
+Rows may either name a cell directly (`W01,S07`) or carry coordinates
+(`W01,12.5,34.0`), which are mapped onto the grid using a configurable origin,
+cell size and y-axis direction. Positions outside the floor are clamped to the
+edge cell rather than dropped. A header is detected automatically; without
+one, give column indices instead of names.
+
+The reader survives a restart of the writer: truncation, in-place rewrite, and
+delete-and-recreate all trigger a clean reread, and a row still being written
+is held until its newline arrives.
+
+> **CSV only has a consequence worth knowing.** Nothing publishes temperature,
+> humidity or smoke, so the watchdog marks every sensor OFFLINE after ~25 s
+> and every asset reads UNKNOWN — positions keep arriving but the board goes
+> grey. Use **CSV + Environment** unless you specifically want that. The tab
+> warns when this is the active state.
 
 The simulator runs as a child process of the backend, so it stops when the
 backend stops and never outlives it. The CLI remains available for CI and
@@ -384,6 +417,8 @@ docker exec dt_postgres psql -U dt_user digital_twin -f /tmp/backup.sql
 | GET/PUT | `/api/simulator/settings` | persisted parameters (stored in `factory_config` under `sim_*`) |
 | GET | `/api/simulator/logs?limit=N` | tail of the simulator's own output |
 | POST | `/api/simulator/start` · `/stop` · `/restart` | lifecycle; a body on start/restart overrides and saves settings |
+| GET | `/api/simulator/csv/files` | CSVs available in the data directory |
+| GET | `/api/simulator/csv/preview?path=` | sniff delimiter, header and columns for mapping |
 
 **WebSocket events**
 

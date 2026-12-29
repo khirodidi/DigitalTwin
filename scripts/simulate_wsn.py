@@ -721,7 +721,8 @@ def run(args):
 
             for a in assets:
                 a.step()
-                pub("wsn/location", [a.id, a.sensor, ts()])
+                if not args.no_location:
+                    pub("wsn/location", [a.id, a.sensor, ts()])
 
             moves = sum(a.moves for a in assets)
             viol  = sum(a.violations for a in assets)
@@ -772,6 +773,11 @@ Examples:
     ap.add_argument("--violation-rate", type=float, default=0.02,
                     help="Chance per move of straying outside authorised area")
     ap.add_argument("--no-config", action="store_true")
+    ap.add_argument("--no-location", action="store_true",
+                    help="Publish environmental readings only. Use when asset "
+                         "positions come from another source (e.g. a CSV "
+                         "written by an external localisation simulator), so "
+                         "the two do not fight over the same assets.")
     ap.add_argument("--cols",      type=int, default=6)
     ap.add_argument("--rows",      type=int, default=5)
     ap.add_argument("--workers",   type=int, default=5)

@@ -65,7 +65,9 @@ OFFLINE with no data.
 ```
 digitaltwin/
 ├── models/state.py              Dataclasses + enums + ZoneRegistry
-├── ingestion/mqtt_parser.py     Parse wsn/env and wsn/location payloads
+├── ingestion/
+│   ├── mqtt_parser.py           Parse wsn/env and wsn/location payloads
+│   └── csv_location_source.py   Follow an external localisation CSV live
 ├── engine/
 │   ├── engine.py                DigitalTwinEngine — started by FastAPI lifespan
 │   ├── state_store.py           In-memory O(1) state, auto-registers sensors
@@ -97,7 +99,7 @@ digitaltwin/
 │   ├── diagnose-build.sh        Shows the real React build error
 │   └── rebuild.sh               Clean rebuild, clears stale bundle caches
 ├── docs/AI_MODELS.md            Full AI spec: algorithms, datasets, I/O
-└── tests/                       test_engine.py · test_ai.py
+└── tests/                       test_engine.py · test_ai.py · test_csv_location_source.py
 ```
 
 ---
@@ -249,6 +251,15 @@ validated and clamped server-side, persisted in `factory_config` under
 outlives the backend. Never pass operator input to a shell — the child is
 spawned with an argument list and a fixed script path.
 
+**Three localisation sources**, selected in the Simulator tab: the built-in
+script, a CSV followed live, or both (`csv+env`, where the script runs with
+`--no-location` so the two do not fight over the same assets). The CSV path
+publishes to the same `wsn/location` topic, so nothing downstream changes.
+Operator-supplied CSV paths are confined to `SIM_DATA_DIR` — `resolve_csv_path`
+rejects anything that escapes it, or the dashboard would be an arbitrary file
+reader. In CSV-only mode nothing publishes env, so every sensor goes OFFLINE
+after ~25 s; the UI warns, and that behaviour is deliberate rather than a bug.
+
 `config_updated` carries `{section}` so `useConfig().refresh(section)` reloads
 only what changed.
 
@@ -280,6 +291,11 @@ These caused real outages; do not reintroduce them.
 **Rules of hooks.** `SensorDetail.jsx` had `if (!sensorId) return null` *before*
 a `useMemo`. Different renders ran different numbers of hooks → React unmounted
 the tree → blank page. Early returns go **after** all hooks.
+
+**Callback props as effect dependencies.** The header clock re-renders the app
+every second, and `ConfigPage` passes a new `showToast` each time. An effect
+that depended on it refetched the simulator settings every second and wiped
+the operator's unsaved edits. Read such props through a ref.
 
 **Duplicate declarations.** Adding `cols` as a prop while a local
 `const cols = …` still existed → `Identifier 'cols' has already been declared`

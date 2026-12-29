@@ -52,9 +52,17 @@ services:
       TEMP_WARNING:       "50.0"
       HUMIDITY_CRITICAL:  "85.0"
       HUMIDITY_WARNING:   "70.0"
+      # Where the backend looks for localisation CSVs written by an external
+      # simulator. Bind-mounted below so a file written on the host appears
+      # inside the container immediately.
+      SIM_DATA_DIR:       /app/data
+      SIM_API_URL:        http://backend:8000
     volumes:
       - model_store:/app/models
       - blueprint_store:/app/static/blueprints
+      # Bind mount, not a named volume: you need to write into it from the
+      # host, where Ptolemy/VisualSense runs.
+      - ./data:/app/data
     ports:
       - "8000:8000"
     depends_on:

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -53,6 +54,13 @@ class SimSettings(BaseModel):
     simulator's own argparse defaults, except the hosts, which default to the
     Docker service names when running in compose.
     """
+    # Where asset positions come from:
+    #   "script"  the built-in Python simulator publishes env + location
+    #   "csv"     a CSV written by an external localisation simulator supplies
+    #             location; nothing publishes env
+    #   "csv+env" CSV supplies location, the script supplies env only
+    source:         str   = "script"
+
     mqtt_host:      str   = os.getenv("MQTT_HOST", "localhost")
     mqtt_port:      int   = int(os.getenv("MQTT_PORT", 1883))
     api_url:        str   = os.getenv("SIM_API_URL", "http://localhost:8000")
@@ -68,6 +76,31 @@ class SimSettings(BaseModel):
     forklifts:      int   = 2
     pallets:        int   = 2
 
+    # ── CSV localisation source ─────────────────────────────────────────────
+    csv_path:          str   = ""
+    csv_position_mode: str   = "sensor"     # "sensor" | "xy"
+    csv_asset_column:  str   = "asset_id"
+    csv_sensor_column: str   = "sensor_id"
+    csv_x_column:      str   = "x"
+    csv_y_column:      str   = "y"
+    csv_timestamp_column: str = ""
+    csv_has_header:    bool  = True
+    csv_delimiter:     str   = ""
+    csv_from_start:    bool  = False
+    csv_poll_ms:       int   = 100
+    csv_origin_x:      float = 0.0
+    csv_origin_y:      float = 0.0
+    csv_cell_width:    float = 10.0
+    csv_cell_height:   float = 10.0
+    csv_invert_y:      bool  = False
+
+
+SOURCES = ("script", "csv", "csv+env")
+
+# Operator-supplied CSV paths are resolved inside this directory, so a path
+# typed into the dashboard cannot read arbitrary files from the server.
+DATA_DIR = Path(os.getenv("SIM_DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
+
 
 # Bounds are generous but finite: they exist to keep a typo from spawning a
 # process that floods the broker or never publishes at all.
@@ -82,7 +115,36 @@ _LIMITS = {
     "workers":        (0, 200),
     "forklifts":      (0, 200),
     "pallets":        (0, 200),
+    "csv_poll_ms":    (20, 10000),
+    "csv_cell_width":  (0.0001, 1e6),
+    "csv_cell_height": (0.0001, 1e6),
 }
+
+
+def resolve_csv_path(raw: str) -> Path:
+    """
+    Resolve an operator-supplied CSV path inside DATA_DIR.
+
+    The path comes from a web form, so it is confined: a bare filename or a
+    relative path is taken as relative to the data directory, and anything
+    that escapes it — `../`, a symlink out, an absolute path elsewhere — is
+    refused. Without this the dashboard would be an arbitrary file reader.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        raise HTTPException(400, "No CSV path given")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    candidate = Path(raw)
+    target = (candidate if candidate.is_absolute() else DATA_DIR / candidate)
+    try:
+        resolved = target.resolve()
+    except OSError as e:
+        raise HTTPException(400, f"Invalid path: {e}")
+    if resolved != DATA_DIR and DATA_DIR not in resolved.parents:
+        raise HTTPException(
+            400, f"CSV must live inside the data directory ({DATA_DIR}). "
+                 f"Put the file there and give its name.")
+    return resolved
 
 
 def _clamp(name: str, value):
@@ -104,6 +166,15 @@ def _sanitise(s: SimSettings) -> SimSettings:
     if not api.startswith(("http://", "https://")):
         raise HTTPException(400, "api_url must start with http:// or https://")
     d["api_url"] = api
+    if d["source"] not in SOURCES:
+        raise HTTPException(400, f"source must be one of {', '.join(SOURCES)}")
+    if d["csv_position_mode"] not in ("sensor", "xy"):
+        raise HTTPException(400, "csv_position_mode must be 'sensor' or 'xy'")
+    if len(d["csv_delimiter"]) > 1:
+        raise HTTPException(400, "csv_delimiter must be a single character")
+    if d["source"] in ("csv", "csv+env"):
+        # Validates and confines the path; raises if it escapes DATA_DIR.
+        resolve_csv_path(d["csv_path"])
     return SimSettings(**d)
 
 
@@ -119,6 +190,9 @@ def load_settings() -> SimSettings:
             cur.execute("SELECT key, value FROM factory_config WHERE key LIKE %s",
                         (_PREFIX + "%",))
             rows = dict(cur.fetchall())
+        # End the read. This is polled, and an open transaction would hold a
+        # lock that blocks e.g. the TRUNCATE in seed_db.sql.
+        conn.commit()
     except Exception as e:
         logger.warning(f"Simulator settings unreadable, using defaults: {e}")
         return SimSettings()
@@ -216,7 +290,7 @@ class SimulatorProcess:
 
     # -- lifecycle -----------------------------------------------------------
 
-    def _argv(self, s: SimSettings) -> list[str]:
+    def _argv(self, s: SimSettings, env_only: bool = False) -> list[str]:
         argv = [
             sys.executable, "-u", str(SIM_SCRIPT),
             "--api",            s.api_url,
@@ -227,6 +301,9 @@ class SimulatorProcess:
             "--waypoints",      str(s.waypoints),
             "--fire-delay",     str(s.fire_delay),
         ]
+        if env_only:
+            # Positions come from the CSV source instead.
+            argv.append("--no-location")
         if not s.use_config:
             argv += ["--no-config",
                      "--cols",      str(s.cols),
@@ -255,19 +332,19 @@ class SimulatorProcess:
             except Exception:
                 pass
 
-    def start(self, s: SimSettings) -> dict:
+    def start(self, s: SimSettings, env_only: bool = False) -> dict:
         with self._lock:
             if self.is_running():
                 raise HTTPException(409, "Simulator is already running")
             if not SIM_SCRIPT.exists():
                 raise HTTPException(500, f"Simulator script not found: {SIM_SCRIPT}")
 
+            argv = self._argv(s, env_only=env_only)
             self._log.clear()
-            self._log.append(
-                f"$ {' '.join(self._argv(s)[1:])}")   # drop the interpreter path
+            self._log.append(f"$ {' '.join(argv[1:])}")  # drop interpreter path
             try:
                 proc = subprocess.Popen(
-                    self._argv(s),
+                    argv,
                     cwd=str(PROJECT_ROOT),            # so `scripts/...` resolves
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -324,21 +401,158 @@ class SimulatorProcess:
 simulator = SimulatorProcess()
 
 
+# ─── CSV localisation source ─────────────────────────────────────────────────
+
+class CsvRunner:
+    """
+    Owns the CSV tailer and the MQTT client it publishes through.
+
+    Kept separate from SimulatorProcess because the two are independent: in
+    "csv+env" mode both run, the script supplying environmental readings and
+    the CSV supplying positions.
+    """
+
+    def __init__(self):
+        self._source = None
+        self._client = None
+        self._lock = threading.Lock()
+
+    @property
+    def running(self) -> bool:
+        return self._source is not None and self._source.running
+
+    def status(self) -> dict:
+        if self._source is None:
+            return {"running": False}
+        return self._source.status()
+
+    def logs(self, limit: int = 200) -> list[str]:
+        return self._source.logs(limit) if self._source else []
+
+    def start(self, s: SimSettings) -> dict:
+        from ingestion.csv_location_source import (
+            CsvLocationSource, CsvSourceConfig)
+        import paho.mqtt.client as mqtt
+
+        with self._lock:
+            if self.running:
+                raise HTTPException(409, "CSV source is already running")
+            path = resolve_csv_path(s.csv_path)
+
+            client = mqtt.Client(client_id=f"dt_csv_source_{os.getpid()}")
+            try:
+                client.connect(s.mqtt_host, s.mqtt_port, keepalive=60)
+                client.loop_start()
+            except Exception as e:
+                raise HTTPException(
+                    502, f"Could not reach the MQTT broker at "
+                         f"{s.mqtt_host}:{s.mqtt_port} — {e}")
+
+            def publish(topic: str, payload: list):
+                client.publish(topic, json.dumps(payload), qos=1)
+
+            cfg = CsvSourceConfig(
+                path=str(path),
+                position_mode=s.csv_position_mode,
+                asset_column=s.csv_asset_column,
+                sensor_column=s.csv_sensor_column,
+                x_column=s.csv_x_column,
+                y_column=s.csv_y_column,
+                timestamp_column=s.csv_timestamp_column,
+                has_header=s.csv_has_header,
+                delimiter=s.csv_delimiter,
+                from_start=s.csv_from_start,
+                poll_interval=max(0.02, s.csv_poll_ms / 1000.0),
+                grid_cols=s.cols, grid_rows=s.rows,
+                origin_x=s.csv_origin_x, origin_y=s.csv_origin_y,
+                cell_width=s.csv_cell_width, cell_height=s.csv_cell_height,
+                invert_y=s.csv_invert_y,
+            )
+            source = CsvLocationSource(cfg, publish=publish)
+            source.start()
+            self._source, self._client = source, client
+            logger.info(f"CSV location source following {path}")
+            return source.status()
+
+    def stop(self) -> dict:
+        with self._lock:
+            if self._source is None:
+                return {"running": False, "message": "CSV source was not running"}
+            self._source.stop()
+            st = self._source.status()
+            if self._client:
+                try:
+                    self._client.loop_stop()
+                    self._client.disconnect()
+                except Exception:
+                    pass
+                self._client = None
+            logger.info("CSV location source stopped")
+            return {**st, "message": "CSV source stopped"}
+
+
+csv_runner = CsvRunner()
+
+
+def _grid_from_config(s: SimSettings) -> SimSettings:
+    """
+    The dashboard always draws the configured grid, so CSV positions are
+    mapped onto that one. The cols/rows settings are only the script's
+    throwaway grid, and serve here just when the database is unavailable.
+    """
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT key, value FROM factory_config "
+                        "WHERE key IN ('grid_cols','grid_rows')")
+            cfg = dict(cur.fetchall())
+        conn.commit()
+        cols = int(cfg.get("grid_cols") or s.cols)
+        rows = int(cfg.get("grid_rows") or s.rows)
+        if cols > 0 and rows > 0:
+            return s.model_copy(update={"cols": cols, "rows": rows})
+    except Exception as e:
+        logger.warning(f"Could not read grid for CSV mapping: {e}")
+    return s
+
+
 def shutdown():
-    """Called from the FastAPI lifespan so a child never outlives the backend."""
-    if simulator.is_running():
+    """Called from the FastAPI lifespan so nothing outlives the backend."""
+    for name, stop in (("CSV source", csv_runner.stop),
+                       ("simulator", simulator.stop)):
         try:
-            simulator.stop()
+            stop()
         except Exception as e:
-            logger.warning(f"Simulator shutdown: {e}")
+            logger.warning(f"{name} shutdown: {e}")
 
 
 # ─── Endpoints ───────────────────────────────────────────────────────────────
 
+def _combined_status(settings: Optional[SimSettings] = None) -> dict:
+    """One view of both sources, so the UI has a single thing to poll."""
+    s = settings or load_settings()
+    script = simulator.status()
+    csv = csv_runner.status()
+    script_up = bool(script.get("running"))
+    csv_up = bool(csv.get("running"))
+    return {
+        "source":  s.source,
+        "running": script_up or csv_up,
+        "script":  script,
+        "csv":     csv,
+        "data_dir": str(DATA_DIR),
+        # Derived from what is actually running, not from what is persisted:
+        # positions are arriving but nothing publishes environmental readings,
+        # so the watchdog will mark every sensor OFFLINE after five missed
+        # cycles and every asset will read UNKNOWN. Surfaced so the UI warns
+        # instead of letting the operator wonder why the board went grey.
+        "env_warning": csv_up and not script_up,
+    }
+
+
 @router.get("/status")
 def get_status():
-    """Current process state plus the settings it was started with."""
-    return simulator.status()
+    return _combined_status()
 
 
 @router.get("/settings")
@@ -358,18 +572,62 @@ def put_settings(body: SimSettings):
 
 @router.get("/logs")
 def get_logs(limit: int = 200):
-    return {"lines": simulator.logs(limit), "running": simulator.is_running()}
+    """
+    Output of both sources, each line tagged by origin: the script's lines
+    first, then the CSV reader's.
+    """
+    lines = ([f"[script] {l}" for l in simulator.logs(limit)] +
+             [f"[csv]    {l}" for l in csv_runner.logs(limit)])
+    return {"lines": lines,
+            "running": simulator.is_running() or csv_runner.running}
+
+
+@router.get("/csv/files")
+def csv_files():
+    """CSV files sitting in the data directory, for the UI to offer."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    out = []
+    for p in sorted(DATA_DIR.rglob("*.csv")):
+        try:
+            st = p.stat()
+            out.append({
+                "name": str(p.relative_to(DATA_DIR)),
+                "size": st.st_size,
+                "modified": datetime.utcfromtimestamp(st.st_mtime).isoformat() + "Z",
+            })
+        except OSError:
+            continue
+    return {"data_dir": str(DATA_DIR), "files": out}
+
+
+@router.get("/csv/preview")
+def csv_preview(path: str):
+    """
+    Sniff a CSV so the operator can map columns by picking from the real
+    header instead of guessing names.
+    """
+    from ingestion.csv_location_source import sniff_csv
+    target = resolve_csv_path(path)
+    try:
+        info = sniff_csv(target)
+    except FileNotFoundError:
+        raise HTTPException(404, f"No such file: {target}")
+    except Exception as e:
+        raise HTTPException(400, f"Could not read CSV: {e}")
+    return {"path": str(target), **info}
 
 
 @router.post("/start")
 def start(body: Optional[SimSettings] = None):
     """
-    Start the simulator. A body overrides and persists the stored settings;
-    without one the stored settings are used as-is.
+    Start whichever sources the selected mode requires.
 
-    A persistence failure is reported in `settings_saved` but does not block
-    the start: the simulator runs with the settings given, they simply will
-    not survive a restart.
+      script   the Python simulator (environment + positions)
+      csv      the CSV tailer only (positions)
+      csv+env  both: CSV positions, simulator environment only
+
+    A persistence failure is reported in `settings_saved` but never blocks a
+    start.
     """
     saved = True
     if body is not None:
@@ -377,16 +635,41 @@ def start(body: Optional[SimSettings] = None):
         saved = save_settings(s)
     else:
         s = load_settings()
-    return {**simulator.start(s), "settings_saved": saved}
+
+    started = []
+
+    if s.source in ("csv", "csv+env"):
+        csv_runner.start(_grid_from_config(s))
+        started.append("csv")
+
+    if s.source in ("script", "csv+env"):
+        try:
+            # In csv+env the script must not publish positions, or it would
+            # fight the CSV over the same assets.
+            simulator.start(s, env_only=(s.source == "csv+env"))
+            started.append("script")
+        except HTTPException:
+            # Leave nothing half-started.
+            if "csv" in started:
+                csv_runner.stop()
+            raise
+
+    return {**_combined_status(s), "started": started, "settings_saved": saved}
 
 
 @router.post("/stop")
 def stop():
-    return simulator.stop()
+    csv_msg = csv_runner.stop()
+    script_msg = simulator.stop()
+    return {**_combined_status(),
+            "message": "; ".join(filter(None, [script_msg.get("message"),
+                                               csv_msg.get("message")]))
+                       or "Stopped"}
 
 
 @router.post("/restart")
 def restart(body: Optional[SimSettings] = None):
+    csv_runner.stop()
     if simulator.is_running():
         simulator.stop()
     return start(body)
