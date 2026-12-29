@@ -36,7 +36,11 @@ docker cp scripts\seed_db.sql dt_postgres:/tmp/seed_db.sql
 docker exec dt_postgres psql -U dt_user -d digital_twin -f /tmp/seed_db.sql
 ```
 
-Then feed it data — no hardware needed:
+Then feed it data — no hardware needed. Open **⚙️ Configuration → 🛰️ Simulator**,
+set the parameters and press **Start**. The simulator runs as a child process
+of the backend, so there is nothing to launch in a second terminal.
+
+Headless alternatives, for CI or a long soak without a browser open:
 
 ```bash
 docker compose --profile sim up simulator     # or: python scripts/simulate_wsn.py
@@ -95,7 +99,7 @@ The engine, dashboard and simulator all assume this mapping.
 
 ## Configuration UI
 
-Click **⚙️ Configuration** in the header. Four tabs:
+Click **⚙️ Configuration** in the header. Five tabs:
 
 | Tab | What you configure |
 |---|---|
@@ -103,6 +107,7 @@ Click **⚙️ Configuration** in the header. Four tabs:
 | 📡 Sensors | Per sensor: coverage type (passage / machine / storage / exit), `passable` flag, description, threshold overrides |
 | 👷 Workers | Add/edit/delete assets · zone and sensor authorisations · **working station** · trajectory |
 | 📍 Trajectory | Pick a worker → observed path on the grid, with the planned route and working station overlaid |
+| 🛰️ Simulator | Configure, start, stop and watch the WSN simulator without leaving the dashboard |
 
 Saving broadcasts a `config_updated` event, and the dashboard reloads only the
 affected section. No restart, no rebuild.
@@ -192,6 +197,15 @@ restart.
 Trajectory-driven, not a random walk. Each asset is assigned an ordered route
 through its authorised area, walks the shortest **passable** path between
 waypoints (BFS), and dwells at each according to that cell's coverage type.
+
+**Run it from the dashboard:** ⚙️ Configuration → 🛰️ Simulator. Set the publish
+interval, violation rate, waypoint count and fire delay, then Start. Status,
+uptime and live output appear in the same tab, and the settings persist in
+`factory_config` like every other factory setting.
+
+The simulator runs as a child process of the backend, so it stops when the
+backend stops and never outlives it. The CLI remains available for CI and
+scripted runs:
 
 ```bash
 python scripts/simulate_wsn.py                                # reads live config from the API
@@ -361,6 +375,15 @@ docker exec dt_postgres psql -U dt_user digital_twin -f /tmp/backup.sql
 | GET | `/api/config/workers/{id}/trajectory?limit=N` |
 | GET/PUT | `/api/config/workers/{id}/trajectory-versions` · `/trajectory-active` |
 | GET/PUT | `/api/config/workers/{id}/station-versions` · `/station-active` |
+
+**Simulator** — backs the Simulator tab; the script runs as a backend child process
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/api/simulator/status` | running · pid · uptime · last exit code · active settings |
+| GET/PUT | `/api/simulator/settings` | persisted parameters (stored in `factory_config` under `sim_*`) |
+| GET | `/api/simulator/logs?limit=N` | tail of the simulator's own output |
+| POST | `/api/simulator/start` · `/stop` · `/restart` | lifecycle; a body on start/restart overrides and saves settings |
 
 **WebSocket events**
 

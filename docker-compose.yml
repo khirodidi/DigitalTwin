@@ -82,7 +82,12 @@ services:
       - backend
     restart: unless-stopped
 
-  # ── WSN simulator (optional: docker compose --profile sim up) ───────────────
+  # ── WSN simulator ───────────────────────────────────────────────────────────
+  # Normally you do NOT need this service: the simulator is configured and
+  # launched from the Configuration page (Simulator tab), running as a child
+  # process of the backend. This profile is the headless alternative, for CI
+  # or for leaving a long soak running without a browser open.
+  #   docker compose --profile sim up simulator
   simulator:
     build:
       context: .
